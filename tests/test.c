@@ -14,6 +14,8 @@ static const char *test_files[] = {
     TEST_SOURCE_DIR "/tests/classes.js",
     TEST_SOURCE_DIR "/tests/edge-cases.js",
     TEST_SOURCE_DIR "/tests/async.js",
+    TEST_SOURCE_DIR "/tests/deep-structures.js",
+    TEST_SOURCE_DIR "/tests/negative-weird.js",
 };
 
 static char *read_file(const char *path, size_t *size)
