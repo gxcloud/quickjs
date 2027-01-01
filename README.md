@@ -1,75 +1,135 @@
 # QuickJS embeddable library
 
-This repository builds the QuickJS JavaScript engine as a Linux static library. It does not include a command-line shell or the upstream `quickjs-libc` host helpers; the embedding application supplies its own I/O, module loading, and other host integrations.
+This repository packages the QuickJS JavaScript engine as a Linux static library and provides both the original C API and a Zig wrapper. It includes the engine, but no command-line shell or `quickjs-libc` host helpers. The embedding application decides how to provide I/O, host functions, and module loading.
 
-## Build
+## Zig API
 
-Install [xmake](https://xmake.io/) and a C toolchain, then run:
+The Zig wrapper targets Zig 0.17.1 or newer. It is allocator-first: a `Runtime` passes the supplied `std.mem.Allocator` to QuickJS for engine allocations.
+
+### Build and import
+
+Build the library and run the Zig wrapper tests:
 
 ```sh
-xmake                 # builds build/<platform>/<arch>/<mode>/libquickjs.a
+zig build
+zig build test
+```
+
+In another Zig package, add this repository as a dependency and import the `quickjs` module exposed by its `build.zig`:
+
+```zig
+const quickjs = @import("quickjs");
+```
+
+### Evaluate a script
+
+`Context.eval` runs ordinary JavaScript as global script source and returns an owned `Value`. Its optional filename is diagnostic metadata for errors and stack traces; it does not read a file.
+
+```zig
+const std = @import("std");
+const quickjs = @import("quickjs");
+
+pub fn main() !void {
+    var runtime = try quickjs.init(std.heap.page_allocator);
+    defer runtime.deinit();
+
+    var context = try runtime.createContext();
+    defer context.deinit();
+
+    var result = try context.eval("6 * 7", .{ .filename = "example.js" });
+    defer result.deinit();
+
+    const answer = try result.toInt(i32);
+    std.debug.print("answer = {d}\n", .{answer});
+}
+```
+
+You can evaluate a function expression, inspect its value, and call it from Zig:
+
+```zig
+var function = try context.eval("(value) => value + 1", .{});
+defer function.deinit();
+var argument = try context.eval("41", .{});
+defer argument.deinit();
+var result = try function.call(null, &.{argument});
+defer result.deinit();
+const answer = try result.toInt(i32); // 42
+```
+
+The first `call` argument is the JavaScript receiver (`this`). `null` means `undefined`. Arguments are borrowed for the duration of the call; the returned value is owned by the caller.
+
+### Values, properties, and strings
+
+`Value.get(name)` reads a property and returns an owned value. `isFunction()` checks whether a value is callable. `ownPropertyNames(allocator)` returns enumerable own string-property names; the caller must free each name and the returned slice with the allocator passed to it. It does not include inherited properties or symbols.
+
+`Value.toString(allocator)` returns an allocator-owned UTF-8 byte slice. `toInt(T)` performs JavaScript integer conversion and then checks whether the result fits in the requested Zig integer type. `toBool()` follows JavaScript truthiness rules.
+
+All values belong to their context. A value must not be used after its context is deinitialized, and a context must not be used after its runtime is deinitialized. Release values first, then contexts, then the runtime; `defer` in that order is the usual pattern.
+
+### Exceptions and pending jobs
+
+Most QuickJS operations that throw return `error.JavaScriptException`. The exception remains pending on the context. Retrieve it with `Context.getException()` and inspect it as a normal owned `Value`, for example with `toString`:
+
+```zig
+const allocator = std.heap.page_allocator;
+const result = context.eval("throw new Error('bad input')", .{}) catch |err| {
+    if (err == error.JavaScriptException) {
+        var exception = context.getException();
+        defer exception.deinit();
+        const message = try exception.toString(allocator);
+        defer allocator.free(message);
+        std.debug.print("JavaScript threw: {s}\n", .{message});
+    }
+    return err;
+};
+defer result.deinit();
+```
+
+QuickJS queues promise reactions as jobs. `Runtime.runJobs()` runs queued jobs until the queue is empty and returns the number executed. If a job throws, it returns `error.JavaScriptException`. The current wrapper does not yet expose the job context from that failure, nor provide a promise-await abstraction or an event loop.
+
+### ES modules
+
+Use `Context.compileModule` to compile module source, then resolve and evaluate it. `Module.namespace()` gives an owned namespace value, from which exports—including `default`—can be read using ordinary property operations.
+
+```zig
+var module = try context.compileModule(
+    "export default { fetch() { return 42; } };",
+    "worker.js",
+);
+defer module.deinit();
+try module.resolve();
+
+var evaluation = try module.evaluate();
+defer evaluation.deinit();
+var namespace = module.namespace();
+defer namespace.deinit();
+var default_export = try namespace.get("default");
+defer default_export.deinit();
+var fetch = try default_export.get("fetch");
+defer fetch.deinit();
+if (fetch.isFunction()) {
+    // Call it with fetch.call(&default_export, &.{ ... }) when arguments exist.
+}
+```
+
+This is a low-level module API, not a worker abstraction. The wrapper currently does not install a module loader, resolve imported source, or expose a standalone static import-list parser. Modules without unresolved imports work; imports require a loader integration that is not included in this wrapper yet. Dynamic imports and host-specific module policies are likewise left to the embedding application.
+
+### Allocator and ownership details
+
+The allocator passed to `quickjs.init` is used for QuickJS runtime allocations through QuickJS's custom allocator hooks. It must remain valid until `Runtime.deinit` completes. The wrapper keeps the allocator state at a stable address for the runtime lifetime. Helper results such as names and converted strings use the allocator explicitly passed to those methods.
+
+Keep `Runtime`, `Context`, `Module`, and `Value` handles at stable addresses while child handles refer to them. Do not copy handles and deinitialize both copies: each handle represents one owned QuickJS reference. The API uses explicit `deinit` methods rather than hidden cleanup.
+
+## C API
+
+The original QuickJS public API is available in `src/quickjs.h`. A minimal C embedding creates a runtime with `JS_NewRuntime()`, creates a context with `JS_NewContext()`, evaluates with `JS_Eval()`, and releases values, context, and runtime using the matching `JS_Free*` functions. See the header for the complete API and ownership rules.
+
+Build the C library and tests with [xmake](https://xmake.io/):
+
+```sh
+xmake
 xmake build quickjs-tests
 xmake run quickjs-tests
 ```
 
-The public API header is `src/quickjs.h`. Link the produced archive with `-lm -ldl -lpthread` (or use the link requirements propagated by the xmake target). Debug and release builds can be selected with `xmake f -m debug` or `xmake f -m release`.
-
-## Minimal C embedding
-
-```c
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "quickjs.h"
-
-int main(void)
-{
-    JSRuntime *rt = JS_NewRuntime();
-    if (!rt)
-        return 1;
-
-    JSContext *ctx = JS_NewContext(rt);
-    if (!ctx) {
-        JS_FreeRuntime(rt);
-        return 1;
-    }
-
-    const char *source = "let answer = 6 * 7; answer";
-    JSValue result = JS_Eval(ctx, source, strlen(source),
-                             "<embedded>", JS_EVAL_TYPE_GLOBAL);
-    if (JS_IsException(result)) {
-        JSValue exception = JS_GetException(ctx);
-        const char *message = JS_ToCString(ctx, exception);
-        fprintf(stderr, "JavaScript error: %s\n",
-                message ? message : "(could not stringify exception)");
-        if (message)
-            JS_FreeCString(ctx, message);
-        JS_FreeValue(ctx, exception);
-        JS_FreeValue(ctx, result);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return 1;
-    }
-
-    int32_t answer;
-    if (JS_ToInt32(ctx, &answer, result) == 0)
-        printf("answer = %d\n", answer);
-    JS_FreeValue(ctx, result);
-
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
-    return 0;
-}
-```
-
-## Core lifecycle and API notes
-
-- Create one `JSRuntime` with `JS_NewRuntime()`, then one or more `JSContext`s with `JS_NewContext(rt)`. A context provides the standard ECMAScript built-ins. Contexts on the same runtime share runtime-level state and can exchange values only through the supported QuickJS APIs.
-- Evaluate source with `JS_Eval(ctx, source, length, filename, flags)`. Use `JS_EVAL_TYPE_GLOBAL` for scripts or `JS_EVAL_TYPE_MODULE` for modules. The source does not need a trailing NUL when its length is supplied.
-- A returned `JSValue` is owned by the caller. Release it with `JS_FreeValue(ctx, value)`. Convert strings with `JS_ToCString()` and release the returned buffer with `JS_FreeCString()`.
-- On `JS_IsException(value)`, retrieve the pending exception using `JS_GetException(ctx)`. The exception is itself an owned value and must be freed.
-- Release contexts before their runtime: `JS_FreeContext(ctx)`, then `JS_FreeRuntime(rt)`. Do not use values or contexts after releasing their owner.
-- Promise callbacks are queued as jobs. Call `JS_ExecutePendingJob(rt, &job_ctx)` until it returns `0`; a negative result indicates a job threw, and the exception is retrieved from `job_ctx` with `JS_GetException()`.
-- Check the return values of conversions and API calls. Many functions report errors by setting a pending JavaScript exception.
-
-For the complete API, declarations, flags, and ownership details, see `src/quickjs.h`. This project currently targets Linux only and is distributed under the terms in `LICENSE`.
+The static archive is written under `build/<platform>/<arch>/<mode>/`. The C target propagates its Linux link requirements through xmake. This project currently targets Linux only.

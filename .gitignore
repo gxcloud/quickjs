@@ -54,8 +54,9 @@ dkms.conf
 # debug information files
 *.dwo
 
-# Xmake cache
+# Xmake and Zig caches
 .xmake/
+.zig-cache/
 build/
 
 # MacOS Cache
