@@ -4,6 +4,7 @@ set_xmakever("2.8.0")
 
 -- This project intentionally supports Linux only.
 set_allowedplats("linux")
+set_toolchains("clang")
 
 add_rules("mode.debug", "mode.release")
 set_languages("gnu11")
