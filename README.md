@@ -114,6 +114,42 @@ if (fetch.isFunction()) {
 
 This is a low-level module API, not a worker abstraction. The wrapper currently does not install a module loader, resolve imported source, or expose a standalone static import-list parser. Modules without unresolved imports work; imports require a loader integration that is not included in this wrapper yet. Dynamic imports and host-specific module policies are likewise left to the embedding application.
 
+### Expose a Zig function as an ES module export
+
+Register a native module on the runtime before compiling JavaScript that imports it. Each export is a Zig function with the wrapper's `NativeFunction` signature:
+
+```zig
+fn answer(
+    context: *quickjs.Context,
+    receiver: quickjs.Value,
+    arguments: []const quickjs.Value,
+) anyerror!quickjs.Value {
+    _ = receiver;
+    if (arguments.len != 0) return error.InvalidValue;
+
+    // Return an owned JS value. More commonly, construct a result from the
+    // arguments using the conversion helpers or evaluate a small JS expression.
+    return context.eval("42", .{});
+}
+
+try runtime.addNativeModule("zig:math", &.{
+    .{ .name = "answer", .function = answer },
+});
+```
+
+The JavaScript module can import and call that export with ordinary ES-module syntax:
+
+```js
+import { answer } from "zig:math";
+export default answer();
+```
+
+The host can then compile and resolve that source with `Context.compileModule`, evaluate it, and inspect its namespace as described above. The wrapper installs a loader for registered Zig modules; unknown specifiers are not resolved by it.
+
+The `Context`, `receiver`, and argument values passed to a native callback are borrowed for the duration of the callback and must not be deinitialized or retained. The callback must return an owned `Value`; ownership transfers to QuickJS. If the callback returns a Zig error, QuickJS receives a generic JavaScript internal error because Zig errors cannot unwind across the C callback boundary. Validate and convert arguments in the callback; detailed custom exception construction is not yet part of this Zig wrapper.
+
+This is native-module registration, not a worker abstraction. The built-in loader handles registered Zig modules only; loading JavaScript files, combining this with another module loader, and applying host-specific resolution policy are not implemented by the current wrapper. `Value.call` remains the separate API for calling JavaScript functions from Zig.
+
 ### Allocator and ownership details
 
 The allocator passed to `quickjs.init` is used for QuickJS runtime allocations through QuickJS's custom allocator hooks. It must remain valid until `Runtime.deinit` completes. The wrapper keeps the allocator state at a stable address for the runtime lifetime. Helper results such as names and converted strings use the allocator explicitly passed to those methods.

@@ -17,6 +17,8 @@ pub const Error = error{
     NotCallable,
     InvalidValue,
     ModuleLoadFailed,
+    ModuleAlreadyRegistered,
+    DuplicateExport,
 };
 
 /// Options for evaluating ordinary global JavaScript source.
@@ -26,8 +28,35 @@ pub const EvalOptions = struct {
 };
 
 /// State retained at a stable address for QuickJS's custom allocator callbacks.
+/// A Zig callback exposed as a JavaScript function in a registered native module.
+/// The `Context`, receiver, and argument values are borrowed for this call. The
+/// returned value must be owned and remains owned by QuickJS after return.
+pub const NativeFunction = *const fn (
+    context: *Context,
+    receiver: Value,
+    arguments: []const Value,
+) anyerror!Value;
+
+/// One named function exported from a native ES module.
+pub const NativeExport = struct {
+    name: [:0]const u8,
+    function: NativeFunction,
+};
+
+const OwnedNativeExport = struct {
+    name: [:0]u8,
+    function: NativeFunction,
+};
+
+const OwnedNativeModule = struct {
+    name: [:0]u8,
+    exports: []OwnedNativeExport,
+};
+
+/// Stable state retained for QuickJS allocator and native-module callbacks.
 const AllocatorState = struct {
     allocator: std.mem.Allocator,
+    native_modules: std.ArrayList(OwnedNativeModule) = .empty,
 };
 
 /// Convert QuickJS's allocator callback state to the Zig state allocated by
@@ -117,6 +146,149 @@ const quickjs_allocator_callbacks = quickjs.JSMallocFunctions{
     .js_malloc_usable_size = quickjsUsableSize,
 };
 
+/// Copy a byte slice into allocator-owned, zero-terminated storage for QuickJS.
+fn duplicateSentinel(allocator: std.mem.Allocator, bytes: []const u8) Error![:0]u8 {
+    const duplicate = allocator.allocSentinel(u8, bytes.len, 0) catch return error.OutOfMemory;
+    @memcpy(duplicate[0..bytes.len], bytes);
+    return duplicate;
+}
+
+/// Free the copied module names and export names owned by the runtime state.
+fn deinitNativeModules(state: *AllocatorState) void {
+    for (state.native_modules.items) |module| {
+        for (module.exports) |exported_function| state.allocator.free(exported_function.name);
+        state.allocator.free(module.exports);
+        state.allocator.free(module.name);
+    }
+    state.native_modules.deinit(state.allocator);
+}
+
+/// Find a previously registered module by the canonical specifier QuickJS
+/// passes to its module loader.
+fn findNativeModule(state: *AllocatorState, module_specifier: []const u8) ?usize {
+    for (state.native_modules.items, 0..) |module, module_index| {
+        if (std.mem.eql(u8, module.name[0..module.name.len], module_specifier)) return module_index;
+    }
+    return null;
+}
+
+/// QuickJS calls this when a module import needs loading. Registered native
+/// modules are materialized as C modules; unknown specifiers are left unresolved.
+fn loadNativeModule(
+    raw_context: ?*quickjs.JSContext,
+    module_name: [*c]const u8,
+    opaque_pointer: ?*anyopaque,
+) callconv(.c) ?*quickjs.JSModuleDef {
+    const context_pointer = raw_context orelse return null;
+    const opaque_state = opaque_pointer orelse return null;
+    const state: *AllocatorState = @ptrCast(@alignCast(opaque_state));
+    const module_specifier = std.mem.span(module_name);
+    const module_index = findNativeModule(state, module_specifier) orelse return null;
+    const module = state.native_modules.items[module_index];
+
+    const module_definition = quickjs.JS_NewCModule(context_pointer, module.name.ptr, initializeNativeModule) orelse return null;
+    const module_index_value = quickjs.JS_NewInt32(context_pointer, @intCast(module_index));
+    if (quickjs.JS_SetModulePrivateValue(context_pointer, module_definition, module_index_value) < 0) return null;
+
+    for (module.exports) |exported_function| {
+        if (quickjs.JS_AddModuleExport(context_pointer, module_definition, exported_function.name.ptr) < 0) return null;
+    }
+    return module_definition;
+}
+
+/// Initialize a registered module by creating its JavaScript-callable exports.
+fn initializeNativeModule(
+    raw_context: ?*quickjs.JSContext,
+    module_definition: ?*quickjs.JSModuleDef,
+) callconv(.c) c_int {
+    const context_pointer = raw_context orelse return -1;
+    const definition = module_definition orelse return -1;
+    const raw_runtime = quickjs.JS_GetRuntime(context_pointer) orelse return -1;
+    const opaque_state = quickjs.JS_GetRuntimeOpaque(raw_runtime) orelse return -1;
+    const state: *AllocatorState = @ptrCast(@alignCast(opaque_state));
+
+    const module_index_value = quickjs.JS_GetModulePrivateValue(context_pointer, definition);
+    defer quickjs.JS_FreeValue(context_pointer, module_index_value);
+    var module_index: i32 = -1;
+    if (quickjs.JS_ToInt32(context_pointer, &module_index, module_index_value) < 0 or module_index < 0) return -1;
+    const module = state.native_modules.items[@intCast(module_index)];
+
+    for (module.exports, 0..) |exported_function, export_index| {
+        const callback_index = globalExportIndex(state, @intCast(module_index), export_index) orelse return -1;
+        const function_value = quickjs.JS_NewCFunctionMagic(
+            context_pointer,
+            nativeFunctionTrampoline,
+            exported_function.name.ptr,
+            0,
+            quickjs.JS_CFUNC_generic_magic,
+            callback_index,
+        );
+        if (quickjs.JS_IsException(function_value) != 0) return -1;
+        if (quickjs.JS_SetModuleExport(context_pointer, definition, exported_function.name.ptr, function_value) < 0) return -1;
+    }
+    return 0;
+}
+
+/// Convert a module/export pair to a compact index carried by QuickJS's
+/// function `magic` field.
+fn globalExportIndex(state: *const AllocatorState, module_index: usize, export_index: usize) ?c_int {
+    var global_index: usize = export_index;
+    for (state.native_modules.items[0..module_index]) |module| global_index += module.exports.len;
+    return std.math.cast(c_int, global_index);
+}
+
+/// Dispatch a QuickJS native function call into its registered Zig callback.
+fn nativeFunctionTrampoline(
+    raw_context: ?*quickjs.JSContext,
+    receiver_value: quickjs.JSValue,
+    argument_count: c_int,
+    raw_arguments: [*c]quickjs.JSValue,
+    callback_index: c_int,
+) callconv(.c) quickjs.JSValue {
+    const context_pointer = raw_context orelse return quickjs.JS_ThrowInternalError(null, "Missing JavaScript context");
+    const raw_runtime = quickjs.JS_GetRuntime(context_pointer) orelse return quickjs.JS_ThrowInternalError(context_pointer, "Missing QuickJS runtime");
+    const opaque_state = quickjs.JS_GetRuntimeOpaque(raw_runtime) orelse return quickjs.JS_ThrowInternalError(context_pointer, "Missing Zig runtime state");
+    const state: *AllocatorState = @ptrCast(@alignCast(opaque_state));
+    const callback = nativeFunctionAt(state, callback_index) orelse return quickjs.JS_ThrowInternalError(context_pointer, "Unknown Zig native function");
+    if (argument_count < 0) return quickjs.JS_ThrowInternalError(context_pointer, "Invalid argument count");
+
+    var runtime_handle = Runtime{
+        .allocator = state.allocator,
+        .allocator_state = state,
+        .raw_runtime = raw_runtime,
+    };
+    var context_handle = Context{ .runtime = &runtime_handle, .raw_context = context_pointer };
+    const borrowed_receiver = Value{ .context = &context_handle, .raw_value = receiver_value };
+    const borrowed_arguments: []const quickjs.JSValue = if (argument_count == 0)
+        &.{}
+    else
+        raw_arguments[0..@intCast(argument_count)];
+    const wrapped_arguments = state.allocator.alloc(Value, borrowed_arguments.len) catch {
+        return quickjs.JS_ThrowInternalError(context_pointer, "Out of memory preparing Zig function arguments");
+    };
+    defer state.allocator.free(wrapped_arguments);
+    for (borrowed_arguments, 0..) |argument, index| {
+        wrapped_arguments[index] = .{ .context = &context_handle, .raw_value = argument };
+    }
+
+    const returned_value = callback(&context_handle, borrowed_receiver, wrapped_arguments) catch {
+        return quickjs.JS_ThrowInternalError(context_pointer, "Zig native function failed");
+    };
+    return returned_value.raw_value;
+}
+
+/// Look up a registered callback by the global index stored in QuickJS's
+/// function magic value.
+fn nativeFunctionAt(state: *const AllocatorState, callback_index: c_int) ?NativeFunction {
+    if (callback_index < 0) return null;
+    var remaining_index: usize = @intCast(callback_index);
+    for (state.native_modules.items) |module| {
+        if (remaining_index < module.exports.len) return module.exports[remaining_index].function;
+        remaining_index -= module.exports.len;
+    }
+    return null;
+}
+
 /// Owns one QuickJS runtime and the Zig allocator backing its engine memory.
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
@@ -133,6 +305,8 @@ pub const Runtime = struct {
             allocator.destroy(allocator_state);
             return error.RuntimeInitFailed;
         };
+        quickjs.JS_SetRuntimeOpaque(raw_runtime, allocator_state);
+        quickjs.JS_SetModuleLoaderFunc(raw_runtime, null, loadNativeModule, allocator_state);
 
         return .{
             .allocator = allocator,
@@ -145,7 +319,42 @@ pub const Runtime = struct {
     /// Contexts and values should already have been released.
     pub fn deinit(self: *Runtime) void {
         quickjs.JS_FreeRuntime(self.raw_runtime);
+        deinitNativeModules(self.allocator_state);
         self.allocator.destroy(self.allocator_state);
+    }
+
+    /// Register a named native ES module whose exports are Zig callbacks.
+    /// Register modules before compiling source that imports them. The current
+    /// loader handles these registered modules but does not load JavaScript files.
+    pub fn addNativeModule(self: *Runtime, name: [:0]const u8, exports: []const NativeExport) Error!void {
+        if (findNativeModule(self.allocator_state, name) != null) return error.ModuleAlreadyRegistered;
+        for (exports, 0..) |exported_function, export_index| {
+            for (exports[0..export_index]) |previous_export| {
+                if (std.mem.eql(u8, previous_export.name[0..previous_export.name.len], exported_function.name[0..exported_function.name.len])) {
+                    return error.DuplicateExport;
+                }
+            }
+        }
+
+        const owned_name = try duplicateSentinel(self.allocator, name[0..name.len]);
+        errdefer self.allocator.free(owned_name);
+        const owned_exports = self.allocator.alloc(OwnedNativeExport, exports.len) catch return error.OutOfMemory;
+        var initialized_exports: usize = 0;
+        errdefer {
+            for (owned_exports[0..initialized_exports]) |owned_export| self.allocator.free(owned_export.name);
+            self.allocator.free(owned_exports);
+        }
+        for (exports, 0..) |exported_function, export_index| {
+            owned_exports[export_index] = .{
+                .name = try duplicateSentinel(self.allocator, exported_function.name[0..exported_function.name.len]),
+                .function = exported_function.function,
+            };
+            initialized_exports += 1;
+        }
+        self.allocator_state.native_modules.append(self.allocator, .{
+            .name = owned_name,
+            .exports = owned_exports,
+        }) catch return error.OutOfMemory;
     }
 
     /// Create a context with the standard ECMAScript built-ins.
@@ -384,6 +593,37 @@ pub const Value = struct {
 /// Initialize a QuickJS runtime using the supplied Zig allocator.
 pub fn init(allocator: std.mem.Allocator) Error!Runtime {
     return Runtime.init(allocator);
+}
+
+fn nativeAnswer(context: *Context, receiver: Value, arguments: []const Value) anyerror!Value {
+    _ = receiver;
+    if (arguments.len != 0) return error.InvalidValue;
+    return context.eval("42", .{});
+}
+
+test "registered Zig callbacks are importable from ES modules" {
+    var runtime = try Runtime.init(std.testing.allocator);
+    defer runtime.deinit();
+    const exports = [_]NativeExport{
+        .{ .name = "answer", .function = nativeAnswer },
+    };
+    try runtime.addNativeModule("zig:test", &exports);
+
+    var context = try runtime.createContext();
+    defer context.deinit();
+    var module = try context.compileModule(
+        "import { answer } from 'zig:test'; export default answer();",
+        "native-import.js",
+    );
+    defer module.deinit();
+    try module.resolve();
+    var evaluation = try module.evaluate();
+    defer evaluation.deinit();
+    var namespace = module.namespace();
+    defer namespace.deinit();
+    var default_export = try namespace.get("default");
+    defer default_export.deinit();
+    try std.testing.expectEqual(@as(i32, 42), try default_export.toInt(i32));
 }
 
 test "allocator-backed runtime evaluates scripts and calls functions" {
